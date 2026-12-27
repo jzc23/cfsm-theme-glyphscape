@@ -35,7 +35,7 @@ export const PingConfig = createContext<PingSettings>({
   emptyMode: "compact",
 })
 
-export type ProbeSeriesPoint = { ts: number; value: number | null }
+export type ProbeSeriesPoint = { ts: number; value: number | null; loss?: number | null }
 
 export type ProbeLine = {
   id: number
@@ -48,6 +48,8 @@ export type ProbeLine = {
   loss: number | null | undefined
   slots: (number | null | undefined)[]
   slotTimes: (number | undefined)[]
+  /** Packet loss percentage aligned to `slots`, when window loss samples exist. */
+  slotLosses?: (number | null | undefined)[]
   /** Real chronological samples (from backend 2h window or live WS accumulation), excluding hidden probes. */
   series: ProbeSeriesPoint[]
   typical: number | null
@@ -195,8 +197,9 @@ export function buildNodeProbeLines(node: Node, wanted: string): ProbeLine[] {
   const allowWindowBlocks = node.sysConfig?.show_three_net_details !== false
   const server = node.cfsmServer
   const rawPingWindow = Array.isArray(node.cfsmPing) ? node.cfsmPing : []
+  const rawLossWindow = Array.isArray(node.cfsmLoss) ? node.cfsmLoss : []
   const pingWindow = allowWindowBlocks ? rawPingWindow : []
-  const lossWindow = allowWindowBlocks && Array.isArray(node.cfsmLoss) ? node.cfsmLoss : []
+  const lossWindow = allowWindowBlocks ? rawLossWindow : []
 
   const selected = selectProbes(node, wanted)
   if (!selected.length) return []
@@ -207,8 +210,20 @@ export function buildNodeProbeLines(node: Node, wanted: string): ProbeLine[] {
     const livePing = server[c.pingField] as number | null | false | undefined
     const liveLoss = server[c.lossField] as number | null | false | undefined
 
+    const lossByTs = new Map<number, number | null>()
+    if (c.windowKey && rawLossWindow.length > 0) {
+      for (const pt of rawLossWindow) {
+        const val = toMetricNumber(pt[c.windowKey])
+        if (val === undefined) continue
+        const rawTs = Number(pt.ts)
+        if (!Number.isFinite(rawTs) || rawTs <= 0) continue
+        lossByTs.set(rawTs < 1e12 ? rawTs * 1000 : rawTs, val)
+      }
+    }
+
     let slots: (number | null | undefined)[] = []
     let slotTimes: (number | undefined)[] = []
+    let slotLosses: (number | null | undefined)[] = []
 
     if (allowWindowBlocks && c.windowKey && pingWindow.length > 0) {
       const slice = pingWindow.slice(-20)
@@ -221,6 +236,14 @@ export function buildNodeProbeLines(node: Node, wanted: string): ProbeLine[] {
         ...Array<undefined>(pad).fill(undefined),
         ...slice.map((pt) => (Number.isFinite(pt.ts) ? Number(pt.ts) : undefined)),
       ]
+      slotLosses = [
+        ...Array<undefined>(pad).fill(undefined),
+        ...slice.map((pt) => {
+          const rawTs = Number(pt.ts)
+          if (!Number.isFinite(rawTs) || rawTs <= 0) return undefined
+          return lossByTs.get(rawTs < 1e12 ? rawTs * 1000 : rawTs)
+        }),
+      ]
     }
 
     const series: ProbeSeriesPoint[] = []
@@ -230,7 +253,8 @@ export function buildNodeProbeLines(node: Node, wanted: string): ProbeLine[] {
         if (val === undefined) continue
         const rawTs = Number(pt.ts)
         if (!Number.isFinite(rawTs) || rawTs <= 0) continue
-        series.push({ ts: rawTs < 1e12 ? rawTs * 1000 : rawTs, value: val })
+        const normTs = rawTs < 1e12 ? rawTs * 1000 : rawTs
+        series.push({ ts: normTs, value: val, loss: lossByTs.get(normTs) })
       }
       series.sort((a, b) => a.ts - b.ts)
     }
@@ -262,6 +286,7 @@ export function buildNodeProbeLines(node: Node, wanted: string): ProbeLine[] {
       loss,
       slots,
       slotTimes,
+      slotLosses,
       series,
       typical: median(answered),
     }
@@ -316,7 +341,14 @@ function latencyTone(v: number | null | undefined): string {
 function lossTone(loss: number): string {
   if (loss >= 10) return "text-hot"
   if (loss >= 3) return "text-warn"
-  return "text-muted-foreground"
+  if (loss > 0) return "text-muted-foreground"
+  return "text-muted-foreground/80"
+}
+
+function formatLossPct(loss: number): string {
+  if (loss <= 0) return "0%"
+  if (loss < 1) return `${Number(loss.toFixed(1))}%`
+  return `${Math.round(loss)}%`
 }
 
 const ms = (v: number | null | undefined, tight = false) =>
@@ -372,7 +404,7 @@ function SparkPingChart({
     }
     const times = [...timeSet].sort((a, b) => a - b)
     if (times.length < 2) {
-      return { times, paths: [] as { key: string; color: string; segments: string[]; dots: { xp: number; yp: number }[]; timeouts: { xp: number }[]; byTs: Map<number, number | null> }[], minVal: null as number | null, maxVal: null as number | null, lo: 0, hi: 100, tMin: 0, tSpan: 1 }
+      return { times, paths: [] as { key: string; color: string; segments: string[]; dots: { xp: number; yp: number }[]; timeouts: { xp: number }[]; byTs: Map<number, number | null>; lossByTs: Map<number, number | null | undefined> }[], minVal: null as number | null, maxVal: null as number | null, lo: 0, hi: 100, tMin: 0, tSpan: 1 }
     }
 
     const tMin = times[0]
@@ -399,7 +431,11 @@ function SparkPingChart({
     const paths = lines.map((line, i) => {
       const color = CHART_COLORS[i % CHART_COLORS.length]
       const byTs = new Map<number, number | null>()
-      for (const pt of line.series) byTs.set(pt.ts, pt.value)
+      const lossByTs = new Map<number, number | null | undefined>()
+      for (const pt of line.series) {
+        byTs.set(pt.ts, pt.value)
+        lossByTs.set(pt.ts, pt.loss)
+      }
 
       const segments: string[] = []
       const dots: { xp: number; yp: number }[] = []
@@ -433,7 +469,7 @@ function SparkPingChart({
       }
       flushRun()
 
-      return { key: line.key, color, segments, dots, timeouts, byTs }
+      return { key: line.key, color, segments, dots, timeouts, byTs, lossByTs }
     })
 
     return { times, paths, minVal, maxVal, lo, hi, tMin, tSpan }
@@ -468,7 +504,9 @@ function SparkPingChart({
         {lines.map((line, i) => {
           const color = CHART_COLORS[i % CHART_COLORS.length]
           const hoveredVal = activeTs !== null ? model.paths[i]?.byTs.get(activeTs) : undefined
+          const hoveredLoss = activeTs !== null ? model.paths[i]?.lossByTs.get(activeTs) : undefined
           const shownVal = activeTs !== null ? hoveredVal : line.latest
+          const shownLoss = activeTs !== null ? hoveredLoss : line.loss
           return (
             <div key={line.key} className={cn("flex min-h-[1.125rem] min-w-0 items-center", grid ? "gap-1" : "gap-1.5")}>
               <span
@@ -482,7 +520,7 @@ function SparkPingChart({
               </span>
               <span aria-hidden className="min-w-0 flex-1 border-b border-dotted border-border/55" />
               <span className={cn("tnum shrink-0 whitespace-nowrap", latencyTone(shownVal))}>
-                <LatestValue line={line} value={shownVal} showLoss={activeTs === null} tight={grid} />
+                <LatestValue line={line} value={shownVal} loss={shownLoss} showLoss tight={grid} />
               </span>
             </div>
           )
@@ -925,11 +963,16 @@ export function alignProbeLineForBlocks(line: ProbeLine, lastSeenSec: number): P
       ...Array<undefined>(pad).fill(undefined),
       ...slice.map((pt) => pt.ts),
     ]
+    const slotLosses: (number | null | undefined)[] = [
+      ...Array<undefined>(pad).fill(undefined),
+      ...slice.map((pt) => pt.loss),
+    ]
     const answered = slice.map((pt) => pt.value).filter((v): v is number => typeof v === "number" && Number.isFinite(v))
     return {
       ...line,
       slots,
       slotTimes,
+      slotLosses,
       typical: median(answered),
     }
   }
@@ -937,27 +980,31 @@ export function alignProbeLineForBlocks(line: ProbeLine, lastSeenSec: number): P
     ...line,
     slots: [...Array<undefined>(19).fill(undefined), line.latest],
     slotTimes: [...Array<undefined>(19).fill(undefined), lastSeenSec > 0 ? lastSeenSec * 1000 : undefined],
+    slotLosses: [...Array<undefined>(19).fill(undefined), line.loss],
     typical: typeof line.latest === "number" && Number.isFinite(line.latest) ? line.latest : null,
   }
 }
 
-/** Latest reading plus a loss marker (`丢` for a loss timeout, `n%` from 1 %). */
-function LatestValue({ line, value = line.latest, showLoss = true, tight = false }: {
+/** Latest reading plus a persistent loss marker (`丢` for a loss timeout, `n%` including `0%`). */
+function LatestValue({ line, value = line.latest, loss = line.loss, showLoss = true, tight = false }: {
   line: ProbeLine
   value?: number | null
+  loss?: number | null
   showLoss?: boolean
   /** `12ms` rather than `12 ms`, for the half-width cells of the 2 × 2 grid. */
   tight?: boolean
 }) {
-  const lossNum = typeof line.loss === "number" ? line.loss : 0
   return (
     <>
       {ms(value, tight)}
       {showLoss &&
-        (line.loss === null ? (
+        (loss === null ? (
           <span className={cn("text-[10px] text-hot", tight ? "ml-0.5" : "ml-1")}>{t("丢")}</span>
-        ) : lossNum >= 1 ? (
-          <span className={cn("text-[10px]", tight ? "ml-0.5" : "ml-1", lossTone(lossNum))}>{Math.round(lossNum)}%</span>
+        ) : typeof loss === "number" ? (
+          <span className={cn("text-[10px]", tight ? "ml-1" : "ml-1", lossTone(loss))}>
+            {!tight && <span className="mr-1 text-muted-foreground/50">·</span>}
+            {formatLossPct(loss)}
+          </span>
         ) : null)}
     </>
   )
@@ -1002,9 +1049,12 @@ const toneLegend = () =>
   t("绿 <{mid} ms · 黄 {mid}–{slow} ms · 红 ≥{slow} ms / 超时", { mid: MID_MS, slow: SLOW_MS })
 
 function probeSummary(line: ProbeLine, hours: number, realtimeOnly: boolean) {
-  const lossNum = typeof line.loss === "number" ? line.loss : 0
   const lossSuffix =
-    line.loss === null ? ` · ${t("丢包 超时")}` : lossNum > 0 ? ` · ${t("丢包 {n} %", { n: lossNum.toFixed(1) })}` : ""
+    line.loss === null
+      ? ` · ${t("丢包 超时")}`
+      : typeof line.loss === "number"
+        ? ` · ${t("丢包 {n} %", { n: line.loss.toFixed(1) })}`
+        : ""
   const windowLabel = realtimeOnly
     ? t("实时采样窗口（后台开启三网详情可看近 {n} 小时历史）", { n: hours })
     : t("近 {n} 小时窗口", { n: hours })
@@ -1018,15 +1068,26 @@ function ProbeBlocks({ line, realtimeOnly, className }: { line: ProbeLine; realt
       role="img"
       aria-label={t("{name} 延迟色块，绿顺畅、黄偏高、红较慢或超时", { name: line.name })}
     >
-      {line.slots.map((v, i) => (
-        <span
-          key={i}
-          className="h-full min-w-0 flex-1 pr-px"
-          data-tip={`${v === undefined ? t("未采样") : hhmm(line.slotTimes[i], realtimeOnly)} · ${v === undefined ? t("无数据") : ms(v)}`}
-        >
-          <span className={cn("block h-full w-full rounded-[1px]", shade(v, line.typical))} />
-        </span>
-      ))}
+      {line.slots.map((v, i) => {
+        const slotLoss = line.slotLosses?.[i]
+        const slotLossTip =
+          v === undefined
+            ? ""
+            : slotLoss === null
+              ? ` · ${t("丢包 超时")}`
+              : typeof slotLoss === "number"
+                ? ` · ${t("丢包 {n} %", { n: slotLoss.toFixed(1) })}`
+                : ""
+        return (
+          <span
+            key={i}
+            className="h-full min-w-0 flex-1 pr-px"
+            data-tip={`${v === undefined ? t("未采样") : hhmm(line.slotTimes[i], realtimeOnly)} · ${v === undefined ? t("无数据") : ms(v)}${slotLossTip}`}
+          >
+            <span className={cn("block h-full w-full rounded-[1px]", shade(v, line.typical))} />
+          </span>
+        )
+      })}
     </span>
   )
 }
@@ -1048,7 +1109,9 @@ function ProbeRow({
     <div
       className={cn(
         "grid min-h-[1.125rem] items-center gap-2 text-xs",
-        wideLabel ? "grid-cols-[minmax(0,7.5rem)_minmax(4rem,1fr)_4.75rem]" : "grid-cols-[4.25rem_minmax(0,1fr)_5.25rem]",
+        wideLabel
+          ? "grid-cols-[minmax(0,7.5rem)_minmax(3.5rem,1fr)_minmax(5.75rem,auto)]"
+          : "grid-cols-[4.25rem_minmax(0,1fr)_minmax(5.75rem,auto)]",
       )}
     >
       <span
@@ -1097,9 +1160,12 @@ function CompactPingGrid({ lines, hours, grid }: { lines: ProbeLine[]; hours: nu
   return (
     <div className={cn("text-xs", grid ? cn(GRID_CLS, "gap-y-1.5") : "space-y-1.5")}>
       {lines.map((line) => {
-        const lossNum = typeof line.loss === "number" ? line.loss : 0
         const lossSuffix =
-          line.loss === null ? ` · ${t("丢包 超时")}` : lossNum > 0 ? ` · ${t("丢包 {n} %", { n: lossNum.toFixed(1) })}` : ""
+          line.loss === null
+            ? ` · ${t("丢包 超时")}`
+            : typeof line.loss === "number"
+              ? ` · ${t("丢包 {n} %", { n: line.loss.toFixed(1) })}`
+              : ""
         const routeSuffix = line.route ? ` (${line.route.value})` : ""
         const summary = `${line.name}${routeSuffix} · ${t("实时延迟（近 {n} 小时详细曲线请点击查看）", { n: hours })}${lossSuffix}\n${toneLegend()}`
         return (
