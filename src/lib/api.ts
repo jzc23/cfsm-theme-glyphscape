@@ -9,10 +9,18 @@ import type {
   SysConfig
 } from '@/types/cfsm'
 import type { SiteConfigEntry } from './cfsmApi'
-import { fetchAllServers, fetchServerDetail } from './cfsmApi'
+import { fetchAllServers, fetchServerDetail, fetchServerHistory } from './cfsmApi'
 import { CfsmWsManager, mergeServerMetrics, preserveLiveLatencyWindow } from './cfsmWs'
 import { isServerOnline, serverToNode } from './cfsmAdapter'
 import { tk } from './i18n'
+import {
+  applyOneHourWindow,
+  buildOneHourBuckets,
+  hasAnyProbe,
+  ingestLiveSampleIntoBuckets,
+  ONE_HOUR_REFRESH_MS,
+  type OneHourBucketState,
+} from './oneHourWindow'
 import type { RouteEntry } from './routeType'
 import type { UnlockInfo } from './unlock'
 
@@ -240,6 +248,8 @@ export function useCfsmNodes({
   const previousNodesRef = useRef<Map<string, Node>>(new Map())
   const wsManagerRef = useRef<CfsmWsManager | null>(null)
   const configByBaseRef = useRef<Map<string, SiteConfig | null>>(new Map())
+  const oneHourBucketsRef = useRef<Map<string, OneHourBucketState>>(new Map())
+  const oneHourInFlightRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     const m = new Map<string, SiteConfig | null>()
@@ -288,6 +298,59 @@ export function useCfsmNodes({
     if (serversRef.current.length) commitServers(serversRef.current)
   }, [lang, commitServers])
 
+  const applyStoredOneHour = useCallback((s: Server, nowMs = Date.now()): Server => {
+    const key = `${s._apiBase || ''}\0${s.id}`
+    const state = oneHourBucketsRef.current.get(key)
+    return state ? applyOneHourWindow(s, state, nowMs) : s
+  }, [])
+
+  const hydrateOneHourHistory = useCallback(async (list: Server[], force = false) => {
+    if (!ready || list.length === 0) return
+    const turnstileEnabled = Boolean(primaryConfig?.turnstile_enabled)
+    const nowMs = Date.now()
+    const targets = list.filter((s) => {
+      if (!isServerOnline(s) || !hasAnyProbe(s)) return false
+      const key = `${s._apiBase || ''}\0${s.id}`
+      if (oneHourInFlightRef.current.has(key)) return false
+      const existing = oneHourBucketsRef.current.get(key)
+      if (!force && existing && nowMs - existing.fetchedAt < ONE_HOUR_REFRESH_MS) return false
+      return true
+    })
+    if (targets.length === 0) return
+
+    const CONCURRENCY = 4
+    let cursor = 0
+    let anyUpdated = false
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const s = targets[cursor++]
+        const key = `${s._apiBase || ''}\0${s.id}`
+        oneHourInFlightRef.current.add(key)
+        try {
+          const res = await fetchServerHistory(s.id, 1, s._apiBase || '', turnstileEnabled, {
+            onUnauthorized: onAuthError,
+            onForbidden: onTurnstileError,
+          })
+          if (Array.isArray(res.data)) {
+            oneHourBucketsRef.current.set(key, buildOneHourBuckets(res.data, Date.now()))
+            anyUpdated = true
+          }
+        } catch {
+          // Fallback silently to /api/servers window + live WS samples
+        } finally {
+          oneHourInFlightRef.current.delete(key)
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()))
+    if (anyUpdated && serversRef.current.length > 0) {
+      const ts = Date.now()
+      commitServers(serversRef.current.map((s) => applyStoredOneHour(s, ts)))
+    }
+  }, [ready, primaryConfig, onAuthError, onTurnstileError, commitServers, applyStoredOneHour])
+
   const loadSnapshot = useCallback(async () => {
     if (!ready) return null
     const turnstileEnabled = Boolean(primaryConfig?.turnstile_enabled)
@@ -303,16 +366,20 @@ export function useCfsmNodes({
       return null
     }
     setError(null)
+    const nowMs = Date.now()
     const prevByKey = new Map(serversRef.current.map((s) => [`${s._apiBase || ''}\0${s.id}`, s]))
-    const nextServers = servers.map((s) => preserveLiveLatencyWindow(prevByKey.get(`${s._apiBase || ''}\0${s.id}`), s))
+    const nextServers = servers.map((s) =>
+      applyStoredOneHour(preserveLiveLatencyWindow(prevByKey.get(`${s._apiBase || ''}\0${s.id}`), s), nowMs),
+    )
     commitServers(nextServers)
+    void hydrateOneHourHistory(nextServers)
     return nextServers
-  }, [ready, primaryConfig, onAuthError, onTurnstileError, commitServers])
+  }, [ready, primaryConfig, onAuthError, onTurnstileError, commitServers, applyStoredOneHour, hydrateOneHourHistory])
 
   // The manager is built once and keeps its callbacks, so they read the latest
   // versions from here rather than the ones in scope when it was built.
-  const latest = useRef({ commitServers, loadSnapshot, onWsTimeout, ageServers })
-  latest.current = { commitServers, loadSnapshot, onWsTimeout, ageServers }
+  const latest = useRef({ commitServers, loadSnapshot, onWsTimeout, ageServers, hydrateOneHourHistory, applyStoredOneHour })
+  latest.current = { commitServers, loadSnapshot, onWsTimeout, ageServers, hydrateOneHourHistory, applyStoredOneHour }
 
   const startWsForServers = useCallback((list: Server[], singleNodeId: string | null) => {
     if (!ready || wsPausedByTimeout) return
@@ -328,7 +395,15 @@ export function useCfsmNodes({
             const patch = latestByServerId.get(s.id)
             if (!patch) return s
             changed = true
-            return mergeServerMetrics(s, patch, receivedAt)
+            const merged = mergeServerMetrics(s, patch, receivedAt)
+            const key = `${baseUrl}\0${s.id}`
+            const existingBuckets = oneHourBucketsRef.current.get(key)
+            if (existingBuckets) {
+              const nextBuckets = ingestLiveSampleIntoBuckets(existingBuckets, patch, receivedAt)
+              oneHourBucketsRef.current.set(key, nextBuckets)
+              return applyOneHourWindow(merged, nextBuckets, receivedAt)
+            }
+            return merged
           })
           if (changed) latest.current.commitServers(updated)
         },
@@ -413,6 +488,18 @@ export function useCfsmNodes({
       wsManagerRef.current?.stop()
     }
   }, [ready, openNodeId, loadSnapshot, startWsForServers])
+
+  // Keep the homepage 20 x 3-minute window aligned and refreshed every 3 minutes.
+  useEffect(() => {
+    if (!ready || openNodeId !== null) return
+    const timer = window.setInterval(() => {
+      if (document.hidden || serversRef.current.length === 0) return
+      const nowMs = Date.now()
+      latest.current.commitServers(serversRef.current.map((s) => latest.current.applyStoredOneHour(s, nowMs)))
+      void latest.current.hydrateOneHourHistory(serversRef.current)
+    }, ONE_HOUR_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [ready, openNodeId])
 
   // If user opens a direct link #/server/<id> and it needs fresh server detail metadata, fetch /api/server once on route open
   useEffect(() => {

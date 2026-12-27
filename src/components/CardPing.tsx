@@ -362,6 +362,12 @@ function hhmm(tsMs: number | undefined, withSeconds = false): string {
   return withSeconds ? `${base}:${String(d.getSeconds()).padStart(2, "0")}` : base
 }
 
+function hhmmBucketRange(tsMs: number | undefined, bucketMinutes: number): string {
+  if (!tsMs) return t("近期")
+  const normalized = tsMs < 1e12 ? tsMs * 1000 : tsMs
+  return `${hhmm(normalized)}–${hhmm(normalized + bucketMinutes * 60_000)}`
+}
+
 const CHART_COLORS = [
   "var(--color-chart-1)",
   "var(--color-chart-2)",
@@ -1061,7 +1067,18 @@ function probeSummary(line: ProbeLine, hours: number, realtimeOnly: boolean) {
   return `${windowLabel} · ${t("常态 {v}", { v: line.typical === null ? "—" : ms(line.typical) })}${lossSuffix}\n${toneLegend()}`
 }
 
-function ProbeBlocks({ line, realtimeOnly, className }: { line: ProbeLine; realtimeOnly: boolean; className?: string }) {
+function ProbeBlocks({
+  line,
+  hours,
+  realtimeOnly,
+  className,
+}: {
+  line: ProbeLine
+  hours: number
+  realtimeOnly: boolean
+  className?: string
+}) {
+  const bucketMinutes = !realtimeOnly && hours > 0 ? Math.max(1, Math.round((hours * 60) / 20)) : 0
   return (
     <span
       className={cn("-mr-px flex min-w-0", className)}
@@ -1069,7 +1086,14 @@ function ProbeBlocks({ line, realtimeOnly, className }: { line: ProbeLine; realt
       aria-label={t("{name} 延迟色块，绿顺畅、黄偏高、红较慢或超时", { name: line.name })}
     >
       {line.slots.map((v, i) => {
+        const slotTs = line.slotTimes[i]
         const slotLoss = line.slotLosses?.[i]
+        const timeLabel =
+          slotTs !== undefined
+            ? bucketMinutes > 0
+              ? hhmmBucketRange(slotTs, bucketMinutes)
+              : hhmm(slotTs, realtimeOnly)
+            : t("未采样")
         const slotLossTip =
           v === undefined
             ? ""
@@ -1078,11 +1102,12 @@ function ProbeBlocks({ line, realtimeOnly, className }: { line: ProbeLine; realt
               : typeof slotLoss === "number"
                 ? ` · ${t("丢包 {n} %", { n: slotLoss.toFixed(1) })}`
                 : ""
+        const valLabel = v === undefined ? (slotTs !== undefined ? t("未采样") : t("无数据")) : ms(v)
         return (
           <span
             key={i}
             className="h-full min-w-0 flex-1 pr-px"
-            data-tip={`${v === undefined ? t("未采样") : hhmm(line.slotTimes[i], realtimeOnly)} · ${v === undefined ? t("无数据") : ms(v)}${slotLossTip}`}
+            data-tip={`${timeLabel} · ${valLabel}${slotLossTip}`}
           >
             <span className={cn("block h-full w-full rounded-[1px]", shade(v, line.typical))} />
           </span>
@@ -1120,7 +1145,7 @@ function ProbeRow({
       >
         <ProbeLabel line={line} grid={false} rowsNameMax="max-w-[3.25rem]" />
       </span>
-      <ProbeBlocks line={line} realtimeOnly={realtimeOnly} className="h-2.5" />
+      <ProbeBlocks line={line} hours={hours} realtimeOnly={realtimeOnly} className="h-2.5" />
       <span className={cn("tnum text-right whitespace-nowrap", latencyTone(line.latest))} data-tip={summary}>
         <LatestValue line={line} />
       </span>
@@ -1144,7 +1169,7 @@ function ProbeCell({ line, hours, realtimeOnly = false }: { line: ProbeLine; hou
           <LatestValue line={line} tight />
         </span>
       </div>
-      <ProbeBlocks line={line} realtimeOnly={realtimeOnly} className="h-2" />
+      <ProbeBlocks line={line} hours={hours} realtimeOnly={realtimeOnly} className="h-2" />
     </div>
   )
 }
