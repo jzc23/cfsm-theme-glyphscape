@@ -14,6 +14,7 @@ import { CfsmWsManager, mergeServerMetrics, preserveLiveLatencyWindow } from './
 import { isServerOnline, serverToNode } from './cfsmAdapter'
 import { tk } from './i18n'
 import {
+  alignToThreeMinBucket,
   applyOneHourWindow,
   buildOneHourBuckets,
   hasAnyProbe,
@@ -250,6 +251,7 @@ export function useCfsmNodes({
   const configByBaseRef = useRef<Map<string, SiteConfig | null>>(new Map())
   const oneHourBucketsRef = useRef<Map<string, OneHourBucketState>>(new Map())
   const oneHourInFlightRef = useRef<Set<string>>(new Set())
+  const lastAlignedBucketRef = useRef<number>(alignToThreeMinBucket(Date.now()))
 
   useEffect(() => {
     const m = new Map<string, SiteConfig | null>()
@@ -281,10 +283,19 @@ export function useCfsmNodes({
     const list = serversRef.current
     const held = previousNodesRef.current
     if (!list.length || !held.size) return
+    const nowMs = Date.now()
+    const currentBucket = alignToThreeMinBucket(nowMs)
+    const bucketRolled = currentBucket > lastAlignedBucketRef.current
     const lapsed = list.some((s) => {
       const node = held.get(s._uid || s.id)
       return node !== undefined && node.online !== isServerOnline(s) && live(s._apiBase || '', s.id)
     })
+    if (bucketRolled) {
+      lastAlignedBucketRef.current = currentBucket
+      commitServers(list.map((s) => latest.current.applyStoredOneHour(s, nowMs)))
+      if (!document.hidden) void latest.current.hydrateOneHourHistory(list)
+      return
+    }
     if (lapsed) commitServers(list)
   }, [commitServers])
 
@@ -488,18 +499,6 @@ export function useCfsmNodes({
       wsManagerRef.current?.stop()
     }
   }, [ready, openNodeId, loadSnapshot, startWsForServers])
-
-  // Keep the homepage 20 x 3-minute window aligned and refreshed every 3 minutes.
-  useEffect(() => {
-    if (!ready || openNodeId !== null) return
-    const timer = window.setInterval(() => {
-      if (document.hidden || serversRef.current.length === 0) return
-      const nowMs = Date.now()
-      latest.current.commitServers(serversRef.current.map((s) => latest.current.applyStoredOneHour(s, nowMs)))
-      void latest.current.hydrateOneHourHistory(serversRef.current)
-    }, ONE_HOUR_REFRESH_MS)
-    return () => window.clearInterval(timer)
-  }, [ready, openNodeId])
 
   // If user opens a direct link #/server/<id> and it needs fresh server detail metadata, fetch /api/server once on route open
   useEffect(() => {
