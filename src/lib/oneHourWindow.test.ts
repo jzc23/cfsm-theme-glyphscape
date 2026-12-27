@@ -69,4 +69,19 @@ describe('oneHourWindow (20 x 3-minute buckets)', () => {
     expect(w2.ping[19].ct).toBe(50)
     expect(w2.loss[19].ct).toBe(35.5)
   })
+
+  it('treats CF KV (null, null) unmatched rows as unsampled instead of timeout', () => {
+    const state = buildOneHourBuckets(
+      [
+        { timestamp: baseBucket + 10_000, ping_ct: null, loss_ct: null },
+        { timestamp: baseBucket - ONE_HOUR_BUCKET_MS + 10_000, ping_ct: null, loss_ct: 100 },
+      ],
+      baseBucket + 20_000,
+    )
+    const w = materializeOneHourWindow(state, baseBucket + 20_000)
+    expect(w.ping[19].ct).toBeUndefined()
+    expect(w.loss[19].ct).toBeUndefined()
+    expect(w.ping[18].ct).toBeNull()
+    expect(w.loss[18].ct).toBe(100)
+  })
 })

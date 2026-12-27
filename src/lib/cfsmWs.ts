@@ -205,6 +205,8 @@ export interface WsManagerCallbacks {
   onLiveTick?: (live: (baseUrl: string, serverId: string) => boolean) => void
   /** A socket came back after dropping: what changed in the gap was not pushed. */
   onReconnected?: () => void
+  /** Periodic HTTP fallback when WS cannot connect (e.g. read-only CF KV Worker edge). */
+  onPollFallback?: () => void
 }
 
 const INITIAL_BACKOFF_MS = 1000
@@ -213,6 +215,8 @@ const MAX_BACKOFF_MS = 30000
 const MAX_RECONNECT_ATTEMPTS = 10
 const SLOW_RETRY_MS = 5 * 60_000
 const RENDER_THROTTLE_MS = 1000
+/** HTTP snapshot poll interval when WS stays unavailable (e.g. CF KV read-only edge returning 503). */
+const HTTP_POLL_FALLBACK_MS = 30_000
 /** A socket down this long reloads the snapshot when it reopens. */
 const RELOAD_AFTER_GAP_MS = 10_000
 /**
@@ -238,6 +242,7 @@ export class CfsmWsManager {
   private attempts = new Map<string, number>()
   private sampleBuffer = new Map<string, Map<string, Partial<Server>>>()
   private flushTimer: number | null = null
+  private lastPollFallbackAt = 0
   private sessionTimeoutTimer: number | null = null
   private timeoutMinutes = 0
   private stopped = true
@@ -421,7 +426,18 @@ export class CfsmWsManager {
       if (this.idle()) return
       this.checkAlive(Date.now())
       const live = this.liveFilter()
-      if (live) this.callbacks.onLiveTick?.(live)
+      if (live) {
+        this.lastPollFallbackAt = 0
+        this.callbacks.onLiveTick?.(live)
+      } else if (this.wantedTargets().length > 0 && this.callbacks.onPollFallback) {
+        const now = Date.now()
+        if (this.lastPollFallbackAt === 0) {
+          this.lastPollFallbackAt = now
+        } else if (now - this.lastPollFallbackAt >= HTTP_POLL_FALLBACK_MS) {
+          this.lastPollFallbackAt = now
+          this.callbacks.onPollFallback()
+        }
+      }
     }, RENDER_THROTTLE_MS)
   }
 

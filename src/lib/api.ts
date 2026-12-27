@@ -250,6 +250,7 @@ export function useCfsmNodes({
   const wsManagerRef = useRef<CfsmWsManager | null>(null)
   const configByBaseRef = useRef<Map<string, SiteConfig | null>>(new Map())
   const oneHourBucketsRef = useRef<Map<string, OneHourBucketState>>(new Map())
+  const oneHourAttemptRef = useRef<Map<string, number>>(new Map())
   const oneHourInFlightRef = useRef<Set<string>>(new Set())
   const lastAlignedBucketRef = useRef<number>(alignToThreeMinBucket(Date.now()))
 
@@ -323,8 +324,8 @@ export function useCfsmNodes({
       if (!isServerOnline(s) || !hasAnyProbe(s)) return false
       const key = `${s._apiBase || ''}\0${s.id}`
       if (oneHourInFlightRef.current.has(key)) return false
-      const existing = oneHourBucketsRef.current.get(key)
-      if (!force && existing && nowMs - existing.fetchedAt < ONE_HOUR_REFRESH_MS) return false
+      const lastAttempt = oneHourAttemptRef.current.get(key) ?? 0
+      if (!force && lastAttempt > 0 && nowMs - lastAttempt < ONE_HOUR_REFRESH_MS) return false
       return true
     })
     if (targets.length === 0) return
@@ -338,14 +339,18 @@ export function useCfsmNodes({
         const s = targets[cursor++]
         const key = `${s._apiBase || ''}\0${s.id}`
         oneHourInFlightRef.current.add(key)
+        oneHourAttemptRef.current.set(key, Date.now())
         try {
           const res = await fetchServerHistory(s.id, 1, s._apiBase || '', turnstileEnabled, {
             onUnauthorized: onAuthError,
             onForbidden: onTurnstileError,
           })
-          if (Array.isArray(res.data)) {
-            oneHourBucketsRef.current.set(key, buildOneHourBuckets(res.data, Date.now()))
-            anyUpdated = true
+          if (Array.isArray(res.data) && res.data.length > 0) {
+            const built = buildOneHourBuckets(res.data, Date.now())
+            if (built.buckets.size > 0) {
+              oneHourBucketsRef.current.set(key, built)
+              anyUpdated = true
+            }
           }
         } catch {
           // Fallback silently to /api/servers window + live WS samples
@@ -427,6 +432,9 @@ export function useCfsmNodes({
         onStatusChange: setWsDown,
         onLiveTick: (live) => latest.current.ageServers(live),
         onReconnected: () => {
+          void latest.current.loadSnapshot()
+        },
+        onPollFallback: () => {
           void latest.current.loadSnapshot()
         }
       })

@@ -1067,6 +1067,25 @@ function probeSummary(line: ProbeLine, hours: number, realtimeOnly: boolean) {
   return `${windowLabel} · ${t("常态 {v}", { v: line.typical === null ? "—" : ms(line.typical) })}${lossSuffix}\n${toneLegend()}`
 }
 
+function inferBucketMinutes(slotTimes: (number | undefined)[], hours: number): number {
+  const diffs: number[] = []
+  for (let i = 1; i < slotTimes.length; i++) {
+    const prev = slotTimes[i - 1]
+    const cur = slotTimes[i]
+    if (prev && cur && cur > prev) {
+      const pMs = prev < 1e12 ? prev * 1000 : prev
+      const cMs = cur < 1e12 ? cur * 1000 : cur
+      const mins = Math.round((cMs - pMs) / 60_000)
+      if (mins >= 1 && mins <= 60) diffs.push(mins)
+    }
+  }
+  if (diffs.length > 0) {
+    diffs.sort((a, b) => a - b)
+    return diffs[diffs.length >> 1]
+  }
+  return hours > 0 ? Math.max(1, Math.round((hours * 60) / 20)) : 0
+}
+
 function ProbeBlocks({
   line,
   hours,
@@ -1078,7 +1097,7 @@ function ProbeBlocks({
   realtimeOnly: boolean
   className?: string
 }) {
-  const bucketMinutes = !realtimeOnly && hours > 0 ? Math.max(1, Math.round((hours * 60) / 20)) : 0
+  const bucketMinutes = !realtimeOnly ? inferBucketMinutes(line.slotTimes, hours) : 0
   return (
     <span
       className={cn("-mr-px flex min-w-0", className)}

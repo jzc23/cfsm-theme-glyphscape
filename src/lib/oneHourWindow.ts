@@ -63,6 +63,10 @@ function addSampleToBucket(
     const pingVal = toMetricVal(sample[slot.pingField])
     const lossVal = toMetricVal(sample[slot.lossField])
     if (pingVal === undefined && lossVal === undefined) continue
+    // On read-only CF KV edge (`/api/history/all`), load rows with no matching ping
+    // sample emit `ping_<slot>: null, loss_<slot>: null`, whereas real timeouts emit
+    // `loss_<slot>: 100`. Treat `(null, null)` as unsampled rather than timeout.
+    if (pingVal === null && lossVal === null) continue
 
     let rec = buckets.get(bucketMs)
     if (!rec) {
@@ -191,6 +195,7 @@ export function materializeOneHourWindow(
 }
 
 export function applyOneHourWindow(server: Server, state: OneHourBucketState, nowMs = Date.now()): Server {
+  if (state.buckets.size === 0) return server
   const { ping, loss } = materializeOneHourWindow(state, nowMs)
   return { ...server, ping, loss }
 }
