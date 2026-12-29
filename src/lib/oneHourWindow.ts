@@ -150,7 +150,7 @@ export function ingestLiveSampleIntoBuckets(
   }
 
   addSampleToBucket(nextBuckets, bucketMs, sample)
-  pruneOldBuckets(nextBuckets, Math.max(normTs, Date.now()))
+  pruneOldBuckets(nextBuckets, normTs)
   return { fetchedAt: state.fetchedAt, buckets: nextBuckets }
 }
 
