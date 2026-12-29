@@ -194,8 +194,17 @@ export function materializeOneHourWindow(
   return { ping, loss }
 }
 
+export function shouldUseOneHourBuckets(state: OneHourBucketState, server: Server): boolean {
+  if (state.buckets.size === 0) return false
+  const existingCount = Array.isArray(server.ping) ? server.ping.length : 0
+  if (existingCount > 0 && state.buckets.size < Math.max(4, Math.ceil(existingCount / 2))) {
+    return false
+  }
+  return true
+}
+
 export function applyOneHourWindow(server: Server, state: OneHourBucketState, nowMs = Date.now()): Server {
-  if (state.buckets.size === 0) return server
+  if (!shouldUseOneHourBuckets(state, server)) return server
   const { ping, loss } = materializeOneHourWindow(state, nowMs)
   return { ...server, ping, loss }
 }

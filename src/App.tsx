@@ -365,7 +365,7 @@ export default function App() {
   const canFetchServers = !configLoading && !configError && !!primaryConfig && !authRequired && !turnstileRequired
   const [open, detailTab, go, setDetailTab] = useNodeRoute()
 
-  const { nodes, error, wsDown, resumeWs, retryWs, reloadNow, retryLoad } = useCfsmNodes({
+  const { nodes, error, wsDown, hasOneHourWindow, resumeWs, retryWs, reloadNow, retryLoad } = useCfsmNodes({
     ready: canFetchServers,
     sites,
     primaryConfig,
@@ -449,7 +449,7 @@ export default function App() {
       show: config.show_ping,
       probes: config.ping_probes,
       layout: config.ping_layout,
-      hours: 1,
+      hours: hasOneHourWindow ? 1 : (primaryConfig?.latency_window?.hours ?? 2),
       style: config.ping_style,
       // `auto` only fills the slot when some card actually has latency to line up with.
       emptyMode:
@@ -458,7 +458,7 @@ export default function App() {
           : config.empty_ping_mode,
       ghostLines: probeLines || 3,
     }),
-    [config.show_ping, config.ping_probes, config.ping_layout, config.ping_style, config.empty_ping_mode, probeLines],
+    [config.show_ping, config.ping_probes, config.ping_layout, config.ping_style, config.empty_ping_mode, probeLines, hasOneHourWindow, primaryConfig?.latency_window?.hours],
   )
 
   const [filters, setFilters] = useState<Filters>(() => {

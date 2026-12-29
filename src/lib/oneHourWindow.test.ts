@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { HistoryMetricRow } from '@/types/cfsm'
+import type { HistoryMetricRow, Server } from '@/types/cfsm'
 import {
   alignToThreeMinBucket,
   buildOneHourBuckets,
@@ -7,6 +7,7 @@ import {
   materializeOneHourWindow,
   ONE_HOUR_BUCKET_COUNT,
   ONE_HOUR_BUCKET_MS,
+  shouldUseOneHourBuckets,
 } from './oneHourWindow'
 
 describe('oneHourWindow (20 x 3-minute buckets)', () => {
@@ -83,5 +84,27 @@ describe('oneHourWindow (20 x 3-minute buckets)', () => {
     expect(w.loss[19].ct).toBeUndefined()
     expect(w.ping[18].ct).toBeNull()
     expect(w.loss[18].ct).toBe(100)
+  })
+
+  it('rejects sparse hourly KV history when /api/servers already has 20 points', () => {
+    const sparse = buildOneHourBuckets(
+      [{ timestamp: baseBucket, ping_ct: 168, loss_ct: 0 }],
+      baseBucket + 60_000,
+    )
+    const serverWith20 = {
+      ping: Array.from({ length: 20 }, (_, i) => ({ ts: baseBucket - i * 360_000, ct: 150 })),
+    } as unknown as Server
+    const serverWithNone = { ping: [] } as unknown as Server
+
+    expect(shouldUseOneHourBuckets(sparse, serverWith20)).toBe(false)
+    expect(shouldUseOneHourBuckets(sparse, serverWithNone)).toBe(true)
+
+    const denseRows: HistoryMetricRow[] = Array.from({ length: 12 }, (_, i) => ({
+      timestamp: baseBucket - i * ONE_HOUR_BUCKET_MS,
+      ping_ct: 150 + i,
+      loss_ct: 0,
+    }))
+    const dense = buildOneHourBuckets(denseRows, baseBucket + 60_000)
+    expect(shouldUseOneHourBuckets(dense, serverWith20)).toBe(true)
   })
 })

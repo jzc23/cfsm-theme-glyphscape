@@ -20,6 +20,7 @@ import {
   hasAnyProbe,
   ingestLiveSampleIntoBuckets,
   ONE_HOUR_REFRESH_MS,
+  shouldUseOneHourBuckets,
   type OneHourBucketState,
 } from './oneHourWindow'
 import type { RouteEntry } from './routeType'
@@ -244,6 +245,7 @@ export function useCfsmNodes({
   const [error, setError] = useState<string | null>(null)
   /** A live socket the page wants is down (dropped, retrying, refused): what is shown may be stale. */
   const [wsDown, setWsDown] = useState(false)
+  const [hasOneHourWindow, setHasOneHourWindow] = useState(false)
 
   const serversRef = useRef<Server[]>([])
   const previousNodesRef = useRef<Map<string, Node>>(new Map())
@@ -253,6 +255,8 @@ export function useCfsmNodes({
   const oneHourAttemptRef = useRef<Map<string, number>>(new Map())
   const oneHourInFlightRef = useRef<Set<string>>(new Set())
   const lastAlignedBucketRef = useRef<number>(alignToThreeMinBucket(Date.now()))
+  const wsEverOpenedRef = useRef(false)
+  const kvPollModeRef = useRef(false)
 
   useEffect(() => {
     const m = new Map<string, SiteConfig | null>()
@@ -347,7 +351,7 @@ export function useCfsmNodes({
           })
           if (Array.isArray(res.data) && res.data.length > 0) {
             const built = buildOneHourBuckets(res.data, Date.now())
-            if (built.buckets.size > 0) {
+            if (shouldUseOneHourBuckets(built, s)) {
               oneHourBucketsRef.current.set(key, built)
               anyUpdated = true
             }
@@ -362,6 +366,7 @@ export function useCfsmNodes({
 
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()))
     if (anyUpdated && serversRef.current.length > 0) {
+      setHasOneHourWindow(oneHourBucketsRef.current.size > 0)
       const ts = Date.now()
       commitServers(serversRef.current.map((s) => applyStoredOneHour(s, ts)))
     }
@@ -429,12 +434,24 @@ export function useCfsmNodes({
         onVisibilityRestored: () => {
           void latest.current.loadSnapshot()
         },
-        onStatusChange: setWsDown,
-        onLiveTick: (live) => latest.current.ageServers(live),
+        onStatusChange: (down) => {
+          setWsDown(kvPollModeRef.current ? false : down)
+        },
+        onLiveTick: (live) => {
+          wsEverOpenedRef.current = true
+          kvPollModeRef.current = false
+          latest.current.ageServers(live)
+        },
         onReconnected: () => {
+          wsEverOpenedRef.current = true
+          kvPollModeRef.current = false
           void latest.current.loadSnapshot()
         },
         onPollFallback: () => {
+          if (!wsEverOpenedRef.current) {
+            kvPollModeRef.current = true
+            setWsDown(false)
+          }
           void latest.current.loadSnapshot()
         }
       })
@@ -553,5 +570,5 @@ export function useCfsmNodes({
     await reloadNow()
   }, [reloadNow])
 
-  return { nodes, error, wsDown, resumeWs, retryWs, reloadNow, retryLoad }
+  return { nodes, error, wsDown, hasOneHourWindow, resumeWs, retryWs, reloadNow, retryLoad }
 }
